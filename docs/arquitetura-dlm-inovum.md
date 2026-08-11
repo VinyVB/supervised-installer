@@ -1,6 +1,12 @@
 # Arquitetura — Sistema de DLM Inovum
 
-**Status:** Rascunho para revisão · **Versão:** 0.1 · **Data:** 2026-08-11
+**Status:** Rascunho para revisão · **Versão:** 0.2 · **Data:** 2026-08-11
+
+> **Mudanças da v0.1 → v0.2** (após definições da Inovum): responsável técnico definido
+> (R7 resolvido); hardware-alvo especificado (Teison Smart Mini, ABB Terra AC, Autel;
+> medidor Chint DTSU666); escopo solar removido; e — a mudança mais relevante — o modelo de
+> topologia foi generalizado para **hierarquia de medição** ([seção 7.4](#74-hierarquia-de-medição--generalização-obrigatória-na-v1)),
+> para acomodar o cenário de medidor por apartamento sem reescrever o alocador depois.
 
 Documento de arquitetura para o software proprietário de *Dynamic Load Management*
 (gerenciamento dinâmico de carga) da Inovum, com paridade funcional de referência
@@ -74,7 +80,17 @@ I-321.0043 da Celesc), que podem impor requisitos adicionais.
 
 ### 2.2 Referência funcional: cFos
 
-O cFos Charging Manager é a referência de escopo. O que ele faz e importa para nós:
+O cFos Charging Manager não é referência teórica: **é a ferramenta que a Inovum usa em
+produção hoje**, com os mesmos carregadores e o mesmo medidor que o produto novo vai
+suportar. Isso é um ativo raro no início de um projeto — significa que existe um sistema de
+referência funcionando, contra o qual podemos comparar comportamento em bancada, e uma
+operação real cujas dores já são conhecidas.
+
+🔴 Aproveitar isso é uma ação concreta: **catalogar o que hoje incomoda no cFos** (limitações,
+falhas recorrentes, o que o cliente pede e ele não faz). Essa lista é o melhor insumo de
+requisitos que o projeto pode ter, e só a Inovum a possui.
+
+O que ele faz e importa para nós:
 balanceamento dinâmico multi-carregador, mapeamento de fases, leitura de medidores de
 múltiplos fabricantes, priorização entre usuários, excedente solar, e operação como
 "proxy" OCPP entre carregador e uma nuvem de terceiros.
@@ -100,12 +116,16 @@ brasileiro, não de amplitude de catálogo.
 | F7 | UI web local para configuração, monitoramento e diagnóstico |
 | F8 | Registro histórico auditável ("caixa-preta") de decisões e medições |
 | F9 | Instalação e atualização offline via Docker Compose |
+| F10 | **Modelo de dados com hierarquia de medição** (múltiplos medidores em níveis distintos) — ver 7.4 |
 
 ### 3.2 Fora do escopo da v1 (mas a arquitetura não pode inviabilizar)
 
 - Nuvem, multi-site, gestão remota — **explicitamente adiado**, mas a fronteira de API
   deve ser desenhada de forma que a nuvem seja um consumidor futuro, não uma reescrita.
-- Excedente solar / integração PV.
+- **Excedente solar / integração PV — descartado pela Inovum.** O produto faz controle de
+  DLM da rede: mede o tronco de entrada e distribui aos carregadores o excedente disponível.
+- **Medição por apartamento em operação** (cenário de instalação individual). O *modelo de
+  dados* entra na v1 (F10); a operação com múltiplos medidores físicos entra na v2.
 - Limitador de **demanda** em janela de 15 min (distinto do limite instantâneo de corrente —
   ver [seção 11.3](#113-demanda-contratada--grupo-a)). Alto valor no Brasil; forte candidato à v2.
 - Faturamento, billing, gestão de usuários finais, RFID, roaming.
@@ -370,6 +390,62 @@ Distinção que importa: **suspenso pelo DLM** (nós reduzimos a zero) é difere
 interno). Confundir os dois faz o alocador reservar corrente para um carro que não vai usá-la.
 O OCPP expõe isso via `SuspendedEVSE` vs `SuspendedEV`.
 
+### 7.4 Hierarquia de medição — generalização obrigatória na v1
+
+A Inovum definiu dois cenários de instalação:
+
+**Cenário A — medição central (v1 operacional).** Um medidor no tronco de entrada. Os
+carregadores dividem o excedente da entrada. É o que o cFos faz hoje na operação atual.
+
+```
+Tronco de entrada  ── medidor central (DTSU666)  · limite: disjuntor geral
+ ├── cp1
+ ├── cp2
+ └── cp3
+```
+
+**Cenário B — medição individual por apartamento (v2 operacional).** O carregador fica
+**depois do medidor do apartamento**, de modo que o morador paga a própria recarga. Aqui
+existem **duas restrições dinâmicas aninhadas**:
+
+```
+Tronco de entrada  ── medidor central          · limite do prédio
+ ├── Apto 101      ── medidor do apto 101      · limite do disjuntor do apto
+ │    └── cp101
+ ├── Apto 102      ── medidor do apto 102      · limite do disjuntor do apto
+ │    └── cp102
+ └── ...
+```
+
+O carregador do apto 101 disputa corrente **com a carga do próprio apartamento** (chuveiro,
+ar-condicionado, forno) *e* está sujeito ao limite do prédio. As duas restrições são
+dinâmicas e independentes.
+
+#### Por que isso entra na v1 mesmo sem ser operacional
+
+O Cenário A é **caso particular** do Cenário B — uma árvore com um único nó medido. Se
+modelarmos só o caso plano agora, o alocador vai assumir "existe um medidor" em vez de
+"cada nó pode ter um medidor", e o Cenário B viraria reescrita do núcleo. Generalizar agora
+custa quase nada; retrofitar depois custa o coração do sistema.
+
+A regra fica:
+
+```python
+def headroom(node, snapshot):
+    if node.meter is not None:
+        # nó medido: o que sobra é o limite menos a carga NÃO-recarga medida neste nó
+        outra_carga = snapshot.meter[node.meter] - soma_corrente_carregadores_abaixo(node)
+        return node.limit - outra_carga - node.reserve
+    else:
+        # nó não medido: só o limite estrutural (disjuntor/cabo) restringe
+        return node.limit
+```
+
+O alocador então respeita o **mínimo entre todos os `headroom` da raiz até a folha** — o que
+já é o comportamento descrito em 7.1, agora com origem dinâmica em cada nível.
+
+⚠️ **O Cenário B tem um limite físico que o software não resolve — ver [8.5](#85-cargas-em-degrau-o-caso-do-chuveiro-elétrico).**
+
 ---
 
 ## 8. Motor de DLM
@@ -458,6 +534,50 @@ pode esperar; **descer corrente é proteção e nunca pode ser adiada** por ramp
 ou dwell time. Qualquer refatoração que "simplifique" isso tratando os dois casos igualmente
 introduz um risco físico. Isso deve estar coberto por teste explícito.
 
+### 8.5 Cargas em degrau: o caso do chuveiro elétrico
+
+No Cenário B (7.4), o carregador divide o disjuntor do apartamento com cargas residenciais
+brasileiras que ligam **em degrau**, sem aviso. O caso extremo é o chuveiro elétrico:
+7 500 W em 220 V são **34 A instantâneos**.
+
+Exemplo concreto — apartamento com disjuntor de 50 A:
+
+| Momento | Carga base | Carregador | Total | vs. disjuntor |
+|---|---|---|---|---|
+| Regime | 8 A | 32 A | 40 A | 80 % — ok |
+| Chuveiro liga | 42 A | 32 A | **74 A** | **148 %** |
+
+**O DLM consegue evitar esse disparo?** Depende inteiramente do **tempo total de reação**, e
+a resposta é "provavelmente sim, mas precisa ser medido, não assumido".
+
+Um disjuntor curva C conforme IEC 60898 tem duas regiões. Na região **magnética** (5–10 × In)
+o disparo é instantâneo — nenhum DLM ajuda, e nem deveria: isso é curto-circuito. Na região
+**térmica**, que é onde 148 % de In cai, o disparo leva de dezenas de segundos a minutos.
+Ou seja, há janela — desde que a cadeia inteira feche dentro dela:
+
+```
+poll Modbus (≤1 s) → decisão (ms) → SetChargingProfile via OCPP (~0,1–1 s)
+   → carregador ajusta PWM → ⚠️ VEÍCULO responde (IEC 61851 admite até 5 s; alguns bem mais)
+```
+
+⚠️ **O elo mais lento não é nosso.** O tempo de resposta do veículo varia por modelo e não
+está sob nosso controle. Por isso:
+
+1. 🔴 **O tempo de reação ponta a ponta deve ser medido por modelo de carregador** e
+   registrado na matriz de compatibilidade (15.4). É um número de segurança, não uma métrica
+   de desempenho.
+2. **A reserva no Cenário B deve ser dimensionada pelo maior degrau esperado**, não por
+   percentual. Se o apartamento tem chuveiro de 34 A, a reserva precisa considerar esse
+   degrau — o que na prática significa limitar o carregador bem abaixo do máximo em
+   instalações com chuveiro no mesmo disjuntor.
+3. **Isso é uma decisão de projeto elétrico, não de software.** Se a conta não fecha, a
+   resposta correta é circuito dedicado ou disjuntor maior — não confiar no DLM para
+   segurar. Cabe ao responsável técnico decidir isso no projeto de cada instalação.
+
+O produto deve **calcular e exibir essa margem no comissionamento**, pedindo ao instalador o
+maior degrau de carga previsto no circuito, e alertando quando a configuração depender de
+uma reação mais rápida do que a medida para aquele carregador.
+
 ---
 
 ## 9. Camada de protocolos
@@ -494,38 +614,123 @@ Base instalada dominante no Brasil. JSON sobre WebSocket.
    `TxDefaultProfile`, `TxProfile`) interagem de formas sutis. Usar o mínimo necessário.
 5. Reconexão de WebSocket, IDs de transação sobreviventes a reboot, relógios dessincronizados.
 
+#### 9.1.1 Modelos homologados na v1
+
+A Inovum definiu três modelos, todos com Ethernet, RFID e OCPP aberto:
+
+| Modelo | Situação | Observações |
+|---|---|---|
+| **Teison Smart Mini** | Vendido pela Inovum | Prioridade máxima de homologação — é o hardware que controlamos comercialmente |
+| **ABB Terra AC** | Recomendado | OCPP 1.6J a partir do FW 1.8.32 |
+| **Autel MaxiCharger AC** | Recomendado | OCPP 1.6J (linha Ultra também 2.0.1) |
+
+> 🟢 **R2 cai de risco alto para médio.** A Inovum já opera hoje esses três modelos com o
+> cFos fazendo gerenciamento de carga. Isso é evidência de campo de que os três respondem a
+> `SetChargingProfile` na configuração real de uso — o risco deixa de ser "será que dá?" e
+> passa a ser "quais são as peculiaridades de cada um?".
+
+**Peculiaridades a verificar na Fase 1** (cada uma vira caso de teste de conformidade):
+
+1. 🔴 **Conflito com o balanceamento nativo do carregador.** Teison tem modelos com load
+   balancing próprio (via TC ou medidor RS-485) e a ABB Terra AC tem gerenciamento local de
+   carga embutido. **Se o balanceamento nativo ficar ativo junto com o nosso, haverá dois
+   controladores disputando a mesma variável** — o resultado típico é oscilação sustentada.
+   Desativar o nativo é item obrigatório do comissionamento (10.4).
+2. ⚠️ **ABB Terra AC — sensibilidade a versão de firmware.** Há relatos de que atualizações
+   de firmware alteraram o comportamento de `SetChargingProfile` (camadas extras de segurança
+   sobre a OCPP 1.6), quebrando gerenciamento de carga que funcionava antes. Consequência
+   direta: **a matriz de compatibilidade precisa registrar versão de firmware, não só
+   modelo**, e atualização de firmware em campo passa a ser evento controlado, não rotina.
+3. **Autel — rigor na validação do perfil.** Há relatos de `PropertyConstraintViolation` em
+   `ChargingProfilePurpose` / `chargingProfileKind` com CSMS de terceiros. Nossa construção
+   de perfil deve ser mínima e conservadora, com os campos ajustáveis por modelo no driver.
+4. Unidade (`A` vs `W`) e presença de corrente por fase em `MeterValues`, por modelo.
+
 ### 9.2 Modbus (medidor)
 
-Modbus TCP (Ethernet) e RTU (RS-485). O medidor do ponto de conexão é a entrada mais
-crítica do sistema — se ele mente, o sistema sobrecarrega a instalação.
+O medidor do ponto de conexão é a entrada mais crítica do sistema — se ele mente, o sistema
+sobrecarrega a instalação.
+
+**Medidor homologado na v1: Chint DTSU666**, já em uso pela Inovum. É um medidor DIN
+trifásico a 4 fios (3P4W) com RS-485/Modbus RTU, e é o mesmo medidor amplamente distribuído
+como acessório de inversores solares no Brasil — o que significa disponibilidade e
+familiaridade de campo abundantes. Boa escolha.
+
+#### 9.2.1 Consequência de arquitetura: RS-485 não é Ethernet
+
+🔴 O DTSU666 fala **Modbus RTU sobre RS-485**, não Modbus TCP. O PC fanless precisa de um
+**conversor USB↔RS-485** ou de um **gateway Modbus TCP/RTU**. Isso é item de BOM e decisão
+de projeto, não detalhe de software:
+
+| Opção | Prós | Contras |
+|---|---|---|
+| Conversor USB↔RS-485 | Barato, simples | Porta serial pode mudar de nome entre reinícios; USB é elo mecânico frágil |
+| Gateway Modbus TCP/RTU | Isolamento galvânico, fica no quadro, PC só usa rede | Mais um dispositivo para alimentar e configurar |
+
+🟡 **Recomendação: gateway TCP/RTU** em instalação definitiva, USB para bancada. O gateway
+tira o PC do barramento elétrico e simplifica o diagnóstico.
+
+⚠️ Se for USB, é **obrigatório** fixar o dispositivo por regra `udev` ligada ao número de
+série do adaptador. Sem isso, `/dev/ttyUSB0` e `/dev/ttyUSB1` trocam de lugar entre
+reinícios e o sistema passa a ler o medidor errado — falha silenciosa, e das piores.
+
+#### 9.2.2 Vantagem: um barramento, vários medidores
+
+RS-485 é multiponto — dezenas de dispositivos no mesmo par trançado, distinguidos por
+endereço Modbus. Isso atende ao **Cenário B (7.4) com elegância**: os medidores de
+apartamento e o medidor central podem compartilhar o mesmo barramento, cada um com seu
+endereço. Não é preciso um canal por medidor.
+
+#### 9.2.3 Drivers declarativos
 
 Cada modelo tem seu mapa de registradores. Solução: **perfis declarativos em arquivo**,
-não código:
+não código — adicionar um medidor vira escrever um YAML e um teste, tarefa que a IA executa
+com segurança; escrever código de driver por modelo, não.
 
 ```yaml
-# drivers/meters/exemplo_generico.yaml
-name: Fabricante Modelo X
-protocol: modbus_tcp
-registers:
-  current_l1: { address: 3000, type: float32, unit: A, scale: 1.0, word_order: big }
-  current_l2: { address: 3002, type: float32, unit: A, scale: 1.0, word_order: big }
-  current_l3: { address: 3004, type: float32, unit: A, scale: 1.0, word_order: big }
-  voltage_l1: { address: 3010, type: float32, unit: V, scale: 1.0, word_order: big }
-  power_total: { address: 3020, type: float32, unit: W, scale: 1.0, word_order: big }
+# drivers/meters/chint_dtsu666.yaml   ⚠️ VALORES A VALIDAR EM BANCADA (ver nota abaixo)
+name: Chint DTSU666
+protocol: modbus_rtu
+serial: { baudrate: 9600, bytesize: 8, parity: N, stopbits: 1 }
+addressing:
+  note: endereço padrão varia por lote (relatos de 1 e de 254) — descobrir, não assumir
+registers:                      # bloco 0x2000 de grandezas instantâneas, float32
+  voltage_l1:  { address: 0x2000, type: float32, unit: V }
+  voltage_l2:  { address: 0x2002, type: float32, unit: V }
+  voltage_l3:  { address: 0x2004, type: float32, unit: V }
+  current_l1:  { address: 0x2006, type: float32, unit: A }
+  current_l2:  { address: 0x2008, type: float32, unit: A }
+  current_l3:  { address: 0x200A, type: float32, unit: A }
+  power_total: { address: 0x2012, type: float32, unit: W }
+scaling:
+  ct_ratio: 1                   # ⚠️ ver 9.2.4
 validation:
   current_max_plausible: 1000   # rejeita leitura absurda
   staleness_timeout_s: 5        # ver seção 10
 ```
 
-Adicionar um medidor novo vira escrever um YAML e um teste — tarefa que a IA executa com
-segurança. Escrever código de driver por modelo, não.
+> **Nota de honestidade sobre estes valores:** o mapa acima é consistente com as fontes
+> públicas que consultei, mas **não consegui validar contra o documento oficial da Chint**
+> (o site foi bloqueado pelo proxy de rede deste ambiente). Trate-o como hipótese inicial.
+> Isso não é um problema de cronograma: qualquer mapa de registrador precisa ser conferido
+> contra o hardware real na Fase 1 de qualquer forma. A Inovum já tem o medidor — a
+> validação de bancada resolve em uma tarde.
 
-⚠️ **Sinal do medidor:** é preciso saber se a corrente medida é importação, exportação ou
-com sinal. Um erro de sinal com geração solar presente faz o sistema acreditar que há
-margem quando não há. Deve haver verificação explícita no comissionamento.
+#### 9.2.4 As três armadilhas do DTSU666
 
-🟡 **Decisão pendente:** definir os 2–3 modelos de medidor homologados primeiro. A escolha
-deve considerar disponibilidade e suporte no Brasil.
+1. 🔴 **Relação de TC (transformador de corrente).** Existem variantes de ligação direta e
+   variantes com TC externo. Na versão com TC, o medidor aplica uma relação configurada
+   internamente. **Se a relação no medidor não bater com a do nosso driver, todas as
+   correntes saem multiplicadas ou divididas por um fator** — e o sistema acredita ter
+   margem que não existe. Deve ser verificado ativamente no comissionamento (10.4),
+   comparando leitura contra uma carga conhecida.
+2. ⚠️ **Sinal / sentido.** É preciso saber se a corrente medida vem com sinal e qual o
+   sentido positivo. TC instalado invertido é erro comum e faz o sistema ler consumo como
+   injeção. Verificação: ligar uma carga conhecida e conferir o sinal.
+3. ⚠️ **3P4W em rede brasileira.** O DTSU666 é um medidor trifásico a quatro fios. Em
+   instalação **bifásica** ou em trifásico sem neutro, a interpretação das grandezas muda —
+   a fase não usada lê zero (ou lixo) e não se pode tratar isso como "carga zero" sem
+   confirmar a topologia declarada em 7.2/11.1.
 
 ---
 
@@ -575,19 +780,22 @@ precisa ser tratado como restrição de projeto elétrico**, não como detalhe d
 O software deve incluir um **assistente de comissionamento** que verifica, e não apenas
 pergunta:
 
-1. Comunicação com medidor e leitura plausível em repouso.
-2. **Verificação de mapeamento de fase:** comanda um carregador por vez a uma corrente
-   conhecida e confirma que a fase esperada foi a que subiu no medidor. Isso detecta
-   fiação/configuração trocada — o erro mais perigoso e mais comum.
-3. Verificação de sinal e de escala do medidor.
-4. Confirmação de que cada carregador respeita `SetChargingProfile` (comanda um valor,
-   mede o resultado).
-5. Confirmação de que o fallback do carregador está configurado.
-6. Registro assinado do comissionamento, para o dossiê da instalação.
+| # | Verificação | Detecta |
+|---|---|---|
+| 1 | Comunicação Modbus e leitura plausível em repouso | Fiação RS-485, endereço, baud |
+| 2 | 🔴 **Relação de TC:** liga carga conhecida e compara com a leitura | TC mal configurado (9.2.4) |
+| 3 | ⚠️ **Sinal/sentido do TC** | TC invertido |
+| 4 | 🔴 **Mapeamento de fase:** comanda um carregador por vez a corrente conhecida e confirma qual fase subiu no medidor | Fiação ou configuração de fase trocada — o erro mais perigoso e mais comum |
+| 5 | 🔴 **Balanceamento nativo do carregador desativado** | Dois controladores disputando a mesma variável (9.1.1) |
+| 6 | Carregador respeita `SetChargingProfile`: comanda um valor, mede o resultado | Modelo/firmware sem SmartCharging funcional |
+| 7 | 🔴 **Tempo de reação ponta a ponta medido** (comando → corrente real) | Base para dimensionar reserva (8.5) |
+| 8 | Fallback de comunicação configurado no carregador | Perda de proteção se o PC cair (10.3) |
+| 9 | Maior degrau de carga previsto no circuito (entrada do instalador) | Dimensionamento de reserva no Cenário B (8.5) |
+| 10 | Registro assinado do comissionamento | Dossiê e rastreabilidade |
 
 Este assistente é entregável de **v1**, não de v2. É o que permite instalação por
-eletricista sem conhecimento do software, e é a evidência auditável que sustenta a ART
-do projetista.
+eletricista sem conhecimento do software, e produz a evidência auditável que sustenta a
+responsabilidade técnica assumida no projeto.
 
 ---
 
@@ -756,9 +964,20 @@ expect:
 ### 15.4 Testes de conformidade por modelo de dispositivo
 
 Para cada carregador e medidor homologado, uma suíte que roda contra o hardware real e
-registra o comportamento observado (suporta SmartCharging? unidade `A` ou `W`? reporta
-corrente por fase? tem fallback?). O resultado vira a **matriz de compatibilidade** —
+registra o comportamento observado. O resultado vira a **matriz de compatibilidade** —
 documento comercial e técnico ao mesmo tempo.
+
+⚠️ **A matriz é indexada por modelo _e versão de firmware_.** O caso da ABB Terra AC (9.1.1),
+em que atualização de firmware alterou o comportamento de `SetChargingProfile`, mostra que
+"ABB Terra AC funciona" é afirmação sem sentido sem a versão junto.
+
+Campos mínimos por entrada: suporta SmartCharging · unidade (`A`/`W`) · reporta corrente por
+fase · tem fallback de comunicação · **tempo de reação medido** (8.5) · balanceamento nativo
+que precisa ser desativado · peculiaridades de validação de perfil.
+
+Consequência operacional: **atualização de firmware de carregador em campo é evento
+controlado**, precedido de reteste em bancada. Vale escrever isso no procedimento de
+instalação, não só no código.
 
 ### 15.5 Portões automatizados de CI
 
@@ -799,16 +1018,22 @@ funcionalidade — o que é a escolha certa dado o modelo de desenvolvimento.
 
 | Fase | Duração | Entregável | Critério de saída |
 |---|---|---|---|
-| **0 — Fundação** | 3–4 sem | Repositório, CI, esqueleto, modelo de domínio, **compra do hardware de teste** | CI verde; topologia modelável em teste |
+| **0 — Fundação** | 3–4 sem | Repositório, CI, esqueleto, modelo de domínio **com hierarquia de medição (7.4)**, montagem da bancada | CI verde; Cenários A e B modeláveis em teste |
 | **1 — Simuladores e protocolo** | 8–10 sem | Simuladores de carregador e medidor; OCPP CSMS lendo MeterValues; Modbus lendo medidor real | Um carregador real e um medidor real visíveis na UI, sem controle |
 | **2 — Núcleo de DLM** | 10–12 sem | Alocador com water-filling, invariantes I1–I7, amortecimento | Todos os cenários de 15.3 passando; controle real de 2+ carregadores |
 | **3 — Comissionamento e UI** | 8 sem | Assistente de comissionamento (10.4), UI de operação e diagnóstico | Instalação executável por eletricista sem apoio |
 | **4 — Robustez** | 8–10 sem | Matriz de falhas (10.2) completa, caixa-preta, atualização com rollback | Injeção de falhas sem violar invariantes de segurança |
 | **5 — Piloto de campo** | contínuo | 1–2 sites reais da Inovum | 30 dias sem violação de limite; dados para calibrar defaults |
 
-🔴 **Caminho crítico é o hardware, não o software.** A compra dos carregadores e do medidor
-de homologação precisa acontecer na Fase 0. Se chegar na Fase 2, atrasa tudo — e a Fase 1
-existe justamente para que a ausência de hardware não bloqueie o desenvolvimento.
+🟢 **O caminho crítico de hardware está resolvido** — a Inovum já possui os três carregadores
+e o DTSU666. O que resta montar na Fase 0 é a **bancada**: PC fanless, conversor/gateway
+RS-485, e um circuito de carga conhecida para validar TC e mapeamento de fase (10.4). A
+Fase 1 continua entregando simuladores, porque desenvolvimento que depende de hardware
+ligado é desenvolvimento lento — e, no nosso modelo, desenvolvimento bloqueado.
+
+**Primeira tarefa técnica concreta, com valor imediato:** validar em bancada o mapa de
+registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, elimina a
+única incerteza factual que sobrou neste documento, e produz o primeiro driver de verdade.
 
 ---
 
@@ -817,49 +1042,72 @@ existe justamente para que a ausência de hardware não bloqueie o desenvolvimen
 | # | Risco | Prob. | Impacto | Mitigação |
 |---|---|---|---|---|
 | R1 | ⚠️ Falha de controle causa sobrecarga real | Baixa | **Crítico** | Fallback do carregador (10.3); limite estático; invariantes testados; software nunca é a única proteção |
-| R2 | Carregadores-alvo não suportam SmartCharging | **Média** | **Alto** | Verificar por modelo na Fase 0/1, antes de compromisso comercial |
+| R2 | Carregadores-alvo não suportam SmartCharging | ~~Média~~ → **Baixa** | Alto | 🟢 **Mitigado:** os três modelos já operam com cFos em campo (9.1.1). Resta caracterizar peculiaridades |
+| R2b | ⚠️ **Atualização de firmware quebra `SetChargingProfile`** | **Média** | **Alto** | Matriz por modelo **e firmware** (15.4); atualização como evento controlado |
 | R3 | Mapeamento de fase incorreto em campo | Média | **Alto** | Verificação ativa no comissionamento (10.4), não configuração manual |
 | R4 | Manutenção por IA acumula dívida até travar | Média | Alto | Monólito simples; cobertura alta; documentar decisões (este doc); recusar complexidade |
 | R5 | Veículos não retomam após suspensão | **Alta** | Médio | Evitar suspensão; dwell time longo; documentar por modelo |
-| R6 | Hardware de teste atrasa | Média | Alto | Simuladores na Fase 1; compra na Fase 0 |
-| R7 | Ausência de validação elétrica humana | — | **Crítico** | 🔴 Contratar engenheiro eletricista responsável — ver seção 19 |
+| R6 | Hardware de teste atrasa | ~~Média~~ → **Baixa** | Alto | 🟢 Inovum já possui os carregadores e o medidor. Simuladores na Fase 1 mantêm o desacoplamento |
+| R7 | Ausência de validação elétrica humana | — | **Crítico** | 🟢 **Resolvido:** responsável técnico definido (técnico registrado, projetos até 800 kVA) |
 | R8 | Reuso indevido de código licenciado | Baixa | Alto | Verificação de licença no CI (ADR-04) |
+| **R9** | 🔴 **Balanceamento nativo do carregador ativo junto com o nosso** | **Alta** | **Alto** | Dois controladores na mesma variável = oscilação sustentada. Desativação verificada no comissionamento (10.4 item 5) |
+| **R10** | 🔴 **Relação de TC do DTSU666 divergente do driver** | **Alta** | **Crítico** | Todas as correntes saem escaladas por um fator; sistema acredita ter margem inexistente. Verificação ativa com carga conhecida (10.4 item 2) |
+| **R11** | ⚠️ Degrau de carga (chuveiro) mais rápido que a reação, no Cenário B | Média | **Alto** | Reserva dimensionada pelo maior degrau; tempo de reação medido por modelo; se não fecha, é projeto elétrico, não software (8.5) |
+| **R12** | Porta serial USB troca de nome entre reinícios | Média | **Alto** | Falha silenciosa — lê o medidor errado. Regra `udev` por número de série, ou gateway TCP/RTU (9.2.1) |
 
 ---
 
 ## 19. Questões em aberto
 
-### 19.1 🔴 Bloqueantes — precisam de decisão antes da Fase 1
+### 19.0 🟢 Resolvidos nesta versão
 
-1. **Engenheiro eletricista responsável.** O modelo "desenvolvimento 100 % por IA" funciona
-   para o software. **Não funciona para a validação elétrica.** Alguém habilitado precisa
-   validar a topologia, os limites de fallback e o comissionamento de cada instalação, e
-   assumir responsabilidade técnica. Quem é essa pessoa? Sem resposta, o produto não deveria
-   comandar corrente em instalação real.
-2. **Modelos de carregador a homologar primeiro.** Precisamos da lista para verificar
-   suporte a SmartCharging (R2). Qual é a base instalada real da Inovum?
-3. **Modelo de medidor.** Qual medidor a Inovum já usa ou pretende especificar?
-4. **Perfil de cliente da v1:** residencial/condomínio (Grupo B) ou comercial/frota
-   (Grupo A)? Isso decide se o limitador de demanda de 15 min (11.3) sobe de prioridade.
+| # | Questão | Resolução |
+|---|---|---|
+| 1 | Responsável técnico | **Técnico registrado da Inovum**, habilitado para projetos até 800 kVA. Elimina R7 |
+| 2 | Carregadores | Teison Smart Mini (próprio), ABB Terra AC, Autel — todos Ethernet + RFID + OCPP aberto |
+| 3 | Medidor | Chint DTSU666 (RS-485/Modbus RTU) |
+| 4 | Solar | **Fora do escopo.** Produto faz DLM de rede: mede o tronco, distribui o excedente |
+
+> **Envelope do produto:** o limite de 800 kVA da habilitação define naturalmente o teto de
+> instalação que a Inovum atende com responsabilidade técnica própria. É um teto alto —
+> cobre a grande maioria dos condomínios — e serve de baliza para dimensionar os cenários de
+> teste. Acima disso, exigiria engenheiro com atribuição maior.
+
+### 19.1 🔴 Bloqueantes remanescentes — antes da Fase 1
+
+1. **Migração da base instalada em cFos.** A Inovum já opera clientes com cFos hoje. O
+   produto novo é **substituto** desses sites ou só para instalações novas? A resposta muda
+   bastante coisa: substituir cria expectativa de paridade funcional imediata com um produto
+   maduro, e exige plano de migração e rollback em cliente ativo. Instalações novas permitem
+   escopo menor e piloto controlado. **Recomendo fortemente começar por instalação nova.**
+2. **Cenário A ou B primeiro, comercialmente?** O documento assume A (medição central) na
+   v1 e B (por apartamento) na v2, com o modelo de dados já generalizado. Confirma?
+3. **Conflito de CSMS:** esses carregadores hoje falam com a nuvem do fabricante (Teison,
+   ABB, Autel) *além* do cFos? Se sim, o proxy OCPP (ADR-06) sobe de prioridade — um
+   carregador OCPP fala com um Central System só.
 
 ### 19.2 🟡 Decisões com default proposto
 
-5. **Proxy OCPP (ADR-06):** v1 ou v2? Default proposto: projetar na v1, implementar na v2 —
-   a menos que os primeiros clientes já tenham nuvem CPO.
+4. **Conversor RS-485 (9.2.1):** default proposto **gateway Modbus TCP/RTU** em campo, USB
+   em bancada.
+5. **Proxy OCPP (ADR-06):** projetar na v1, implementar na v2 — sujeito à questão 3.
 6. **Política de enfileiramento (8.3):** default conservador, sem rodízio automático.
 7. **Stack de front-end (13):** default sem build pesado.
-8. **Escala típica:** quantos carregadores por site? 5, 20, 100? Muda pouco a arquitetura
-   até ~100, mas define os cenários de teste.
+8. **Escala típica:** quantos carregadores e quantos apartamentos por site? Define os
+   cenários de teste e o número de dispositivos por barramento RS-485.
 
 ### 19.3 Perguntas de negócio que afetam a arquitetura
 
-9. **Modelo comercial:** vendido junto com o carregador, licença perpétua, ou assinatura?
-   Assinatura exige checagem de licenciamento e, portanto, alguma conectividade — o que
-   contradiz "100 % local". Precisa ser resolvido antes de fechar a fronteira de rede.
-10. **Quem instala e dá suporte?** Se for rede de parceiros, o assistente de comissionamento
+9. **Grupo A ou B?** Condomínios grandes costumam ser Grupo A, com demanda contratada. Se a
+   base de clientes for majoritariamente Grupo A, o limitador de demanda de 15 min (11.3)
+   provavelmente vale mais que qualquer outra funcionalidade da v2.
+10. **Modelo comercial:** vendido junto com o carregador, licença perpétua, ou assinatura?
+    Assinatura exige checagem de licenciamento e, portanto, alguma conectividade — o que
+    contradiz "100 % local". Precisa ser resolvido antes de fechar a fronteira de rede.
+11. **Quem instala e dá suporte?** Se for rede de parceiros, o assistente de comissionamento
     e a matriz de compatibilidade sobem muito de prioridade.
-11. **A Inovum pretende fabricar hardware de EVSE?** Se sim, o ADR-03 (EVerest) deve ser
-    revisitado em 12–18 meses.
+12. **A Inovum pretende fabricar hardware de EVSE?** Vender o Teison hoje não é o mesmo que
+    fabricar. Se um dia for, o ADR-03 (EVerest) deve ser revisitado.
 
 ---
 
@@ -877,7 +1125,27 @@ existe justamente para que a ausência de hardware não bloqueie o desenvolvimen
 | **Grupo A / Grupo B** | Classes tarifárias ANEEL — média tensão com demanda contratada / baixa tensão |
 | **ART** | Anotação de Responsabilidade Técnica |
 
-## Apêndice B — Referências
+## Apêndice B — BOM de referência
+
+**Bancada de desenvolvimento (Fase 0):**
+
+| Item | Observação |
+|---|---|
+| PC fanless, Ubuntu Server LTS | Alvo de produção; usar o mesmo modelo desde a bancada |
+| Chint DTSU666 | Já disponível na Inovum |
+| Conversor USB↔RS-485 **e** gateway Modbus TCP/RTU | Testar os dois; decidir a questão 19.2.4 com dado |
+| Teison Smart Mini, ABB Terra AC, Autel MaxiCharger | Já disponíveis |
+| Circuito de carga conhecida e mensurável | 🔴 **Essencial** — valida relação de TC, sinal e mapeamento de fase (10.4) |
+| Simulador de veículo (EV simulator) ou veículo real | Sem carga real no conector, `SetChargingProfile` não é verificável de verdade |
+
+**Instalação em campo (por site):** PC fanless · gateway Modbus TCP/RTU · DTSU666 (central,
+e um por apartamento no Cenário B) · switch de rede · idealmente VLAN dedicada (seção 16).
+
+🟡 O simulador de veículo é o item que costuma ser esquecido e que mais atrasa a Fase 1.
+Vale definir cedo se será equipamento comercial ou um veículo da equipe disponível para
+testes.
+
+## Apêndice C — Referências
 
 - ABNT NBR 17019:2022 — Instalações elétricas de baixa tensão: alimentação de veículos elétricos
 - ABNT NBR 5410 — Instalações elétricas de baixa tensão
@@ -886,3 +1154,9 @@ existe justamente para que a ausência de hardware não bloqueie o desenvolvimen
 - Energisa NDU 042; Celesc I-321.0043 — normas de distribuidora para recarga
 - `mobilityhouse/ocpp` (MIT); `pymodbus-dev/pymodbus` (BSD-3); `evcc-io/evcc` (MIT, com
   componentes sponsor-gated); `EVerest/EVerest` (Apache-2.0)
+- Chint — DTSU666/DSSU666 User Manual e Communication Protocol (mapa de registradores;
+  ⚠️ não validado neste documento — ver 9.2.3)
+- ABB — *Terra AC Charger OCPP 1.6 Implementation Overview* (FW 1.8.32 / 1.8.34) e
+  *Terra AC Wallbox Load Management User Manual*
+- Autel — MaxiCharger AC Wallbox, documentação OCPP 1.6J
+- Teison — Smart Mini / plataforma OCPP e load balancing
