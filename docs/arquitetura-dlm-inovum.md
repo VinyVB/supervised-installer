@@ -1,11 +1,22 @@
 # Arquitetura — Sistema de DLM Inovum
 
-**Status:** Rascunho para revisão · **Versão:** 0.3 · **Data:** 2026-08-11
+**Status:** Rascunho para revisão · **Versão:** 0.4 · **Data:** 2026-08-11
+
+> 🟢 **O núcleo descrito nas seções 6 a 8 está implementado** em
+> [`inovum-dlm/`](../inovum-dlm/README.md): modelo de domínio, cálculo de margem com
+> hierarquia de medição, alocador water-filling com prioridades e fila, amortecimento
+> assimétrico, e os invariantes I1–I8 verificados por teste de propriedade. O condomínio de
+> referência (7.5) roda como cenário canônico em CI.
 
 > **v0.1 → v0.2:** responsável técnico definido (R7 resolvido); hardware-alvo especificado
 > (Teison Smart Mini, ABB Terra AC, Autel; medidor Chint DTSU666); escopo solar removido;
 > topologia generalizada para **hierarquia de medição**
 > ([7.4](#74-hierarquia-de-medição--generalização-obrigatória-na-v1)).
+>
+> **v0.3 → v0.4:** plano de medição definido pela Inovum — **67 medidores** (entrada,
+> torres e uma por unidade), com o andar **derivado pela soma dos apartamentos**, e um
+> gateway Modbus TCP/IP por andar. Isso resolve R13 e R14 e cria R13b (derivação
+> incompleta). Núcleo de decisão implementado e testado.
 >
 > **v0.2 → v0.3:** incorporado o **caso de referência do condomínio de 2 torres**
 > ([7.5](#75-caso-de-referência-condomínio-2-torres--8-andares--4-apartamentos)), que
@@ -517,41 +528,50 @@ de recarga recém-instalado.
 O mesmo raciocínio vale, em escala maior, para o disjuntor de 400 A da torre: uma abertura
 ali derruba **32 apartamentos**.
 
-#### 7.5.4 Recomendação: medir cada nível que se quer proteger
+#### 7.5.4 ✅ Plano de medição definido: 67 medidores, andar derivado por soma
 
-A regra é direta: **um nível só pode ser gerenciado dinamicamente se tiver medidor próprio.**
-Sem medidor, o nó só admite limite estático — e limite estático significa reservar
+A regra é direta: **um nível só pode ser gerenciado dinamicamente se tiver medição válida.**
+Sem medição, o nó só admite limite estático — e limite estático significa reservar
 conservadoramente, que é justamente o desperdício que o produto existe para eliminar.
 
-| Nível | Medidores | Impacto de uma abertura | Prioridade |
-|---|---|---|---|
-| Entrada | 1 | Prédio inteiro / multa de demanda | 🔴 Obrigatório |
-| Torre | 2 | 32 apartamentos | 🔴 **Alta** |
-| Andar | 16 | 4 apartamentos | 🔴 **Alta** |
-| Apartamento | 64 | 1 apartamento (o próprio morador) | 🟡 Desejável, não crítico |
+**Plano adotado pela Inovum:**
 
-**Proposta para este contrato: 19 medidores** (1 entrada + 2 torres + 16 andares). Isso
-torna dinâmicos todos os níveis de **infraestrutura compartilhada** — os que, ao abrir,
-afetam terceiros.
+| Nível | Medidores | Como a carga do nível é conhecida |
+|---|---|---|
+| Entrada | 1 | Medição direta |
+| Torre | 2 | Medição direta |
+| Andar | **0** | **Derivada:** soma dos 4 medidores de apartamento |
+| Apartamento | 64 | Medição direta |
+| **Total** | **67** | |
 
-O nível de apartamento fica **estático na primeira fase**, com uma consequência que precisa
-ser dita ao cliente: o carregador é alimentado depois do disjuntor de 50 A da unidade, então
-disputa esses 50 A com a carga do próprio apartamento. Sem medidor na unidade, o sistema não
-sabe quanto o morador está consumindo. Mitigação: **limitar o carregador a um teto
-conservador** (ex.: 20–25 A em vez de 32 A), deixando margem para o chuveiro. A falha
-residual — o morador ligar tudo junto e abrir o próprio disjuntor — é contida à unidade dele
-e compreensível para ele.
+Este plano é melhor que a proposta anterior de 19 medidores, e o motivo é a posição do
+carregador: como ele fica **depois do medidor da unidade**, o medidor do apartamento vê a
+carga do morador *somada* à do carro. A soma dos 4 apartamentos é, portanto, exatamente a
+carga do andar — o disjuntor de 125 A fica protegido dinamicamente **sem medidor próprio**.
+E, de quebra, resolve o nível do apartamento, que na proposta anterior ficaria estático.
 
-> 💡 **Isso vira produto:** o medidor por apartamento passa a ser um *upgrade* vendável —
-> quem quiser recarga em velocidade máxima instala o medidor da unidade e o sistema libera
-> o teto. Alinha o custo com quem se beneficia dele.
+⚠️ **A derivação tem uma fragilidade que exige regra explícita no software.** Se um medidor
+de apartamento ficar obsoleto, a soma do andar sai **subestimada** — e o erro aponta na
+direção perigosa, com margem aparente maior que a real. Por isso:
 
-Economicamente a conta é fácil: 19 DTSU666 custam uma fração de um único reforço de busway
-ou de entrada, e são o que sustenta tecnicamente a dispensa do fator de demanda 1.
+> **Regra de obsolescência para nós derivados:** se *qualquer* parcela estiver ausente ou
+> obsoleta, a derivação inteira é inválida e o andar degrada para o limite estático. Uma
+> derivação incompleta nunca é tratada como parcial.
 
-🔴 **Falta um dado:** qual o disjuntor geral da entrada e a demanda contratada do condomínio?
-Sem ele não dá para dizer quanta recarga o prédio comporta no agregado — e é o número que
-define a promessa comercial.
+Implementado em `headroom.py` e coberto por
+`test_stale_apartment_meter_invalidates_the_derived_floor`.
+
+#### 7.5.4.1 Gateways: um por andar
+
+A Inovum definiu **um gateway Modbus TCP/IP por andar** — 16 gateways, 4 medidores por
+barramento RS-485. Isso resolve o orçamento de varredura de 9.2.5 com folga: ~0,3 s por
+andar, e os 16 andares varrem **em paralelo** sobre a rede Ethernet. Também respeita o
+limite elétrico de cargas por segmento sem esforço.
+
+Restam os medidores de entrada e de torre, que precisam de destino: 🟡 gateway próprio ou
+agregados a um dos gateways de andar. Recomendo **gateway próprio para entrada + torres** —
+são os três medidores mais críticos da instalação e merecem um caminho que não dependa da
+infraestrutura de um andar específico.
 
 #### 7.5.5 Redistribuição entre níveis — o comportamento descrito está correto
 
@@ -902,20 +922,23 @@ o tempo de reação de 8.5, que é parâmetro de segurança, degrada junto.
 unitárias. 83 medidores não cabem em um barramento **de forma alguma**, independente de
 velocidade.
 
-**Consequência de projeto — três medidas combinadas:**
+**✅ Resolvido pelo plano da Inovum: um gateway Modbus TCP/IP por andar.**
 
-1. 🔴 **Segmentar o barramento.** Mínimo de um segmento por torre, mais um para
-   entrada/torres. No caso de referência: **3 gateways Modbus TCP/RTU**, ~7 medidores cada,
-   varredura de ~0,6 s em paralelo. Com medição por apartamento, segmentar por torre e por
-   prumada.
-2. **Elevar a velocidade** para 19 200 ou 38 400 bps, se o DTSU666 suportar — 🟡 a
-   confirmar na validação de bancada (9.2.3).
-3. **Varredura priorizada.** Níveis de infraestrutura compartilhada (entrada, torre, andar)
-   em 1 s; medidores de apartamento em 5 s. A assimetria é justificada: falha em nó
-   compartilhado afeta terceiros, falha na unidade é contida ao morador (7.5.4).
+Com 4 medidores por gateway, cada barramento varre em ~0,3 s, e os 16 andares varrem **em
+paralelo** sobre Ethernet — o gargalo deixa de existir, e o limite elétrico de cargas por
+segmento fica com folga enorme. É a solução certa, e por margem larga.
 
-> Isto ajusta a recomendação de 9.2.1: o gateway Modbus TCP/RTU continua sendo a escolha
-> certa, mas **o número de gateways é função da topologia**, não fixo em um.
+Isto ajusta a recomendação de 9.2.1: o gateway Modbus TCP/RTU continua sendo a escolha
+certa, mas **o número de gateways é função da topologia**, não fixo em um.
+
+Duas observações que sobrevivem ao dimensionamento:
+
+1. 🟡 **Concorrência no gateway.** Um gateway TCP/RTU serializa as requisições no lado
+   RS-485, por mais conexões TCP que aceite. O software deve manter **uma conexão por
+   gateway** e enfileirar ali, em vez de abrir uma por medidor e presumir paralelismo que
+   não existe do outro lado.
+2. **Varredura priorizada continua útil**, agora como defesa e não como necessidade: se um
+   gateway degradar, os níveis compartilhados (entrada, torre) devem manter cadência.
 
 ---
 
@@ -1262,8 +1285,9 @@ registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, 
 | **R10** | 🔴 **Relação de TC do DTSU666 divergente do driver** | **Alta** | **Crítico** | Todas as correntes saem escaladas por um fator; sistema acredita ter margem inexistente. Verificação ativa com carga conhecida (10.4 item 2) |
 | **R11** | ⚠️ Degrau de carga (chuveiro) mais rápido que a reação, no Cenário B | Média | **Alto** | Reserva dimensionada pelo maior degrau; tempo de reação medido por modelo; se não fecha, é projeto elétrico, não software (8.5) |
 | **R12** | Porta serial USB troca de nome entre reinícios | Média | **Alto** | Falha silenciosa — lê o medidor errado. Regra `udev` por número de série, ou gateway TCP/RTU (9.2.1) |
-| **R13** | 🔴 **Nível intermediário sem medidor (andar/torre) abre disjuntor** | **Alta** | **Crítico** | Carga dos apartamentos é invisível a um medidor de entrada. Uma abertura de andar derruba 4 unidades; de torre, 32. Medir todo nível compartilhado (7.5.4) |
-| **R14** | 🔴 **Saturação do barramento Modbus** | **Alta** | **Alto** | 19 medidores em um barramento já estouram o laço de 1 s; 83 excedem o limite elétrico de RS-485. Segmentar por torre/prumada (9.2.5) |
+| **R13** | Nível intermediário sem medidor abre disjuntor | ~~Alta~~ → **Baixa** | Crítico | 🟢 **Mitigado:** plano de 67 medidores cobre entrada, torres e unidades; andar é derivado por soma (7.5.4) |
+| **R13b** | ⚠️ **Derivação incompleta superestima a margem do andar** | Média | **Alto** | Novo risco criado pela derivação: um medidor de apartamento obsoleto subestima a soma. Regra de invalidação total, testada (7.5.4) |
+| **R14** | Saturação do barramento Modbus | ~~Alta~~ → **Baixa** | Alto | 🟢 **Resolvido:** um gateway TCP/IP por andar, 4 medidores cada, varredura paralela (9.2.5) |
 | **R15** | Fila permanente deixa moradores sem carregar | **Alta** | Médio | Problema comercial em condomínio. Rodízio justo com janela e contabilização de energia (8.3) |
 
 ---
@@ -1369,15 +1393,17 @@ registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, 
 | PC fanless, Ubuntu Server | 1 | — |
 | DTSU666 na entrada | 1 | Com TC — dimensionar pelo disjuntor geral |
 | DTSU666 por torre | 2 | Com TC de 400 A |
-| DTSU666 por andar | 16 | Com TC de 125 A |
-| DTSU666 por apartamento | (64) | 🟡 Fase 2 / upgrade vendável (7.5.4) |
-| **Gateway Modbus TCP/RTU** | **3** | 🔴 Um por segmento — ver orçamento de varredura (9.2.5) |
-| Switch de rede | 1+ | 64 carregadores em Ethernet |
+| DTSU666 por apartamento | 64 | Faixa de 50 A — verificar se cabe ligação direta |
+| **Gateway Modbus TCP/IP** | **16 + 1** | Um por andar; 🟡 recomendado um dedicado a entrada + torres |
+| Switch de rede | 1+ | 64 carregadores + 17 gateways em Ethernet |
 | VLAN dedicada para energia | — | Seção 16 |
 
-⚠️ Os medidores de andar e torre são **necessariamente com TC** (125 A e 400 A estão acima
-da faixa de ligação direta). São 19 relações de TC para configurar e conferir — o que faz da
-verificação automática de TC (10.4 item 2) uma economia de horas, não um detalhe.
+Sem medidor de andar: a carga do andar é a soma dos 4 medidores de apartamento (7.5.4).
+
+⚠️ Os medidores de entrada e de torre são **necessariamente com TC** (acima da faixa de
+ligação direta). Os de apartamento, a 50 A, podem admitir ligação direta — 🟡 confirmar na
+validação de bancada, porque muda a instalação de 64 pontos. Cada TC é uma relação para
+configurar e conferir, o que faz da verificação automática (10.4 item 2) economia de horas.
 
 🟡 O simulador de veículo é o item que costuma ser esquecido e que mais atrasa a Fase 1.
 Vale definir cedo se será equipamento comercial ou um veículo da equipe disponível para

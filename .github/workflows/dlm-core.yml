@@ -1,0 +1,39 @@
+name: DLM core
+
+on:
+  push:
+    paths:
+      - "inovum-dlm/**"
+      - ".github/workflows/dlm-core.yml"
+  pull_request:
+    paths:
+      - "inovum-dlm/**"
+      - ".github/workflows/dlm-core.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: inovum-dlm
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: pip install -e '.[dev]'
+
+      # Portão de segurança: os invariantes de I1 a I8 substituem a revisão
+      # humana de engenharia. Uma falha aqui bloqueia o merge.
+      - name: Invariantes e cenários
+        run: pytest -q
+
+      - name: Tipagem estrita
+        run: mypy
