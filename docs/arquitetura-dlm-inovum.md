@@ -1,12 +1,18 @@
 # Arquitetura — Sistema de DLM Inovum
 
-**Status:** Rascunho para revisão · **Versão:** 0.2 · **Data:** 2026-08-11
+**Status:** Rascunho para revisão · **Versão:** 0.3 · **Data:** 2026-08-11
 
-> **Mudanças da v0.1 → v0.2** (após definições da Inovum): responsável técnico definido
-> (R7 resolvido); hardware-alvo especificado (Teison Smart Mini, ABB Terra AC, Autel;
-> medidor Chint DTSU666); escopo solar removido; e — a mudança mais relevante — o modelo de
-> topologia foi generalizado para **hierarquia de medição** ([seção 7.4](#74-hierarquia-de-medição--generalização-obrigatória-na-v1)),
-> para acomodar o cenário de medidor por apartamento sem reescrever o alocador depois.
+> **v0.1 → v0.2:** responsável técnico definido (R7 resolvido); hardware-alvo especificado
+> (Teison Smart Mini, ABB Terra AC, Autel; medidor Chint DTSU666); escopo solar removido;
+> topologia generalizada para **hierarquia de medição**
+> ([7.4](#74-hierarquia-de-medição--generalização-obrigatória-na-v1)).
+>
+> **v0.2 → v0.3:** incorporado o **caso de referência do condomínio de 2 torres**
+> ([7.5](#75-caso-de-referência-condomínio-2-torres--8-andares--4-apartamentos)), que
+> confirma o modelo de grupos/subgrupos e expõe dois problemas de dimensionamento no plano
+> atual: 🔴 **um medidor só na entrada não protege os disjuntores de andar e torre** (7.5.3)
+> e 🔴 **19 medidores não cabem em um único barramento RS-485** (9.2.5). Política de fila
+> revista para exigir rodízio na v1 (8.3).
 
 Documento de arquitetura para o software proprietário de *Dynamic Load Management*
 (gerenciamento dinâmico de carga) da Inovum, com paridade funcional de referência
@@ -446,6 +452,134 @@ já é o comportamento descrito em 7.1, agora com origem dinâmica em cada níve
 
 ⚠️ **O Cenário B tem um limite físico que o software não resolve — ver [8.5](#85-cargas-em-degrau-o-caso-do-chuveiro-elétrico).**
 
+### 7.5 Caso de referência: condomínio 2 torres × 8 andares × 4 apartamentos
+
+Contrato em negociação pela Inovum, adotado aqui como **cenário de teste canônico** — se a
+arquitetura atende este caso, atende a maioria.
+
+#### 7.5.1 Topologia
+
+```
+Entrada  ── medidor central                      · disjuntor geral: A DEFINIR
+ ├── Torre A            (busway)                 · 400 A
+ │    ├── Andar 1                                · 125 A
+ │    │    ├── Apto 101 · 50 A ── cp101          (carregador APÓS o disjuntor da unidade)
+ │    │    ├── Apto 102 · 50 A ── cp102
+ │    │    ├── Apto 103 · 50 A ── cp103
+ │    │    └── Apto 104 · 50 A ── cp104
+ │    ├── Andar 2 … Andar 8                      · 125 A cada
+ └── Torre B            (idem)                   · 400 A
+```
+
+**Sim, é exatamente o modelo de grupos e subgrupos do cFos**, e o aninhamento arbitrário da
+seção 7.1 já o expressa sem nenhuma extensão: `Panel` contém `Panel` contém `ChargePoint`.
+Total: 64 apartamentos, 64 carregadores, 4 níveis de restrição.
+
+#### 7.5.2 A conta de sobrescrição — o que o DLM está realmente fazendo
+
+| Nível | Qtd | Disjuntor | Soma dos filhos | Sobrescrição |
+|---|---|---|---|---|
+| Torre | 2 | 400 A | 8 × 125 A = 1 000 A | **2,5 ×** |
+| Andar | 16 | 125 A | 4 × 50 A = 200 A | **1,6 ×** |
+| Apartamento | 64 | 50 A | — | — |
+
+Somando na base: 64 × 50 A = **3 200 A de disjuntores de unidade sobre 800 A de torres —
+4 × de sobrescrição**. Se todos os 64 carregadores puxassem 32 A ao mesmo tempo, seriam
+2 048 A contra 800 A disponíveis. O DLM não é otimização aqui: é o que torna a instalação
+possível. É exatamente o caso que a NBR 17019 endereça (seção 2.1).
+
+#### 7.5.3 🔴 O problema do plano de medição: um medidor na entrada não protege os níveis intermediários
+
+O plano descrito prevê **um medidor na entrada** e grupos/subgrupos para torre, andar e
+apartamento. Aqui está a falha, e ela é séria:
+
+Agrupar carregadores por andar permite somar **a corrente dos carregadores** daquele andar
+(via `MeterValues` do OCPP). Isso protege o disjuntor do andar contra a carga **de recarga**.
+Mas o disjuntor de 125 A do andar carrega **a carga dos 4 apartamentos também** — chuveiro,
+ar-condicionado, forno — e essa parcela é **invisível** para um medidor que está na entrada.
+
+Cenário real, 19 h de um dia útil:
+
+| | Corrente no andar |
+|---|---|
+| 2 dos 4 apartamentos com chuveiro ligado (34 A cada) | 68 A |
+| Demais cargas dos 4 apartamentos | ~20 A |
+| **Subtotal não medido pelo sistema** | **88 A de 125 A** |
+| Margem real para recarga | **37 A** |
+| Alocação do DLM enxergando só a entrada (que tem folga) | 4 × 32 A = **128 A** |
+| **Total no disjuntor do andar** | **216 A → 173 % de 125 A** |
+
+⚠️ **Resultado: o disjuntor do andar abre, e 4 apartamentos ficam sem energia.** Não é
+hipótese remota — 19 h em condomínio brasileiro é exatamente o horário em que chuveiro e
+carro plugado coincidem. Aconteceria com frequência, e o culpado aparente seria o sistema
+de recarga recém-instalado.
+
+O mesmo raciocínio vale, em escala maior, para o disjuntor de 400 A da torre: uma abertura
+ali derruba **32 apartamentos**.
+
+#### 7.5.4 Recomendação: medir cada nível que se quer proteger
+
+A regra é direta: **um nível só pode ser gerenciado dinamicamente se tiver medidor próprio.**
+Sem medidor, o nó só admite limite estático — e limite estático significa reservar
+conservadoramente, que é justamente o desperdício que o produto existe para eliminar.
+
+| Nível | Medidores | Impacto de uma abertura | Prioridade |
+|---|---|---|---|
+| Entrada | 1 | Prédio inteiro / multa de demanda | 🔴 Obrigatório |
+| Torre | 2 | 32 apartamentos | 🔴 **Alta** |
+| Andar | 16 | 4 apartamentos | 🔴 **Alta** |
+| Apartamento | 64 | 1 apartamento (o próprio morador) | 🟡 Desejável, não crítico |
+
+**Proposta para este contrato: 19 medidores** (1 entrada + 2 torres + 16 andares). Isso
+torna dinâmicos todos os níveis de **infraestrutura compartilhada** — os que, ao abrir,
+afetam terceiros.
+
+O nível de apartamento fica **estático na primeira fase**, com uma consequência que precisa
+ser dita ao cliente: o carregador é alimentado depois do disjuntor de 50 A da unidade, então
+disputa esses 50 A com a carga do próprio apartamento. Sem medidor na unidade, o sistema não
+sabe quanto o morador está consumindo. Mitigação: **limitar o carregador a um teto
+conservador** (ex.: 20–25 A em vez de 32 A), deixando margem para o chuveiro. A falha
+residual — o morador ligar tudo junto e abrir o próprio disjuntor — é contida à unidade dele
+e compreensível para ele.
+
+> 💡 **Isso vira produto:** o medidor por apartamento passa a ser um *upgrade* vendável —
+> quem quiser recarga em velocidade máxima instala o medidor da unidade e o sistema libera
+> o teto. Alinha o custo com quem se beneficia dele.
+
+Economicamente a conta é fácil: 19 DTSU666 custam uma fração de um único reforço de busway
+ou de entrada, e são o que sustenta tecnicamente a dispensa do fator de demanda 1.
+
+🔴 **Falta um dado:** qual o disjuntor geral da entrada e a demanda contratada do condomínio?
+Sem ele não dá para dizer quanta recarga o prédio comporta no agregado — e é o número que
+define a promessa comercial.
+
+#### 7.5.5 Redistribuição entre níveis — o comportamento descrito está correto
+
+> *"Se um andar tiver sua potência reduzida, esse novo excedente é redistribuído para os
+> demais veículos."*
+
+Correto, com uma precisão importante sobre **onde** o excedente reaparece. Quando a carga
+dos apartamentos do andar 3 sobe, os carregadores do andar 3 cedem corrente. Essa corrente
+**não** é redistribuída dentro do andar 3 (o gargalo é lá) — ela volta a ficar disponível
+**no nó pai, a torre**, e é o water-filling (8.2) que a reoferece aos andares 1, 2 e 4–8,
+respeitando o disjuntor de 125 A de cada um.
+
+É exatamente por isso que a alocação é resolvida por water-filling sobre a árvore inteira, e
+não por divisão de cotas fixas por grupo: a redistribuição entre irmãos cai como consequência
+natural do algoritmo, sem regra especial.
+
+#### 7.5.6 ⚠️ Escala muda a política de fila
+
+Com 4 × de sobrescrição e 64 unidades, **a fila (8.3) deixa de ser caso de borda e vira
+regime normal de operação** em horário de pico. Isso invalida a recomendação anterior de
+"sem rodízio automático na v1": com 64 moradores pagantes, deixar 20 permanentemente parados
+enquanto 12 carregam não é aceitável comercialmente nem defensável em assembleia de
+condomínio.
+
+**Rodízio justo com janela de tempo sobe para requisito de v1** neste perfil de cliente, com
+o cuidado de 8.3 (veículos que não retomam) resolvido por janelas longas — dezenas de
+minutos, não segundos.
+
 ---
 
 ## 8. Motor de DLM
@@ -512,9 +646,18 @@ Isso gera as decisões mais delicadas do sistema:
   específico de modelo. **Portanto: prefira manter 6 A a suspender**, e trate suspensão
   como último recurso, com dwell time longo.
 
-🟡 **Decisão pendente:** política padrão de enfileiramento. Recomendo começar
-conservador — suspender o mínimo possível, dwell time de suspensão alto (ex.: 15 min), sem
-rodízio automático na v1 — e só introduzir rodízio depois de dados de campo.
+**Política revista após o caso de referência (7.5.6):** a recomendação inicial era começar
+sem rodízio automático na v1. **Isso não se sustenta em condomínio com alta sobrescrição.**
+Com 64 unidades disputando 4 × mais capacidade do que existe, a fila é regime normal em
+horário de pico, e um rodízio ausente significa moradores permanentemente parados — problema
+comercial e de assembleia, não técnico.
+
+Política para a v1:
+- Suspender o mínimo possível; preferir sempre 6 A a parar (risco de não retomada).
+- Dwell time de suspensão longo: **dezenas de minutos**, nunca segundos.
+- **Rodízio justo por janela de tempo**, com contabilização de energia já entregue na
+  sessão, para que quem esperou tenha prioridade na janela seguinte.
+- Prioridade configurável por unidade, para casos legítimos (acessibilidade, uso comercial).
 
 ### 8.4 Estabilidade: evitando oscilação
 
@@ -731,6 +874,48 @@ validation:
    instalação **bifásica** ou em trifásico sem neutro, a interpretação das grandezas muda —
    a fase não usada lê zero (ou lixo) e não se pode tratar isso como "carga zero" sem
    confirmar a topologia declarada em 7.2/11.1.
+
+#### 9.2.5 🔴 Orçamento de varredura Modbus — o limite que aparece na escala real
+
+A recomendação de 9.2.2 ("um barramento, vários medidores") vale para poucos dispositivos.
+No caso de referência (7.5), com 19 medidores, ela **já não fecha**. Vale corrigir isso antes
+que vire decisão de projeto.
+
+Uma transação Modbus RTU a 9 600 bps, lendo o bloco de grandezas instantâneas, custa:
+
+```
+requisição (8 B ≈ 8 ms) + resposta (~33 B ≈ 34 ms)
+  + silêncio entre quadros (~4 ms) + tempo de resposta do escravo (10–50 ms)
+  ≈ 55–100 ms por medidor
+```
+
+| Configuração | Medidores | Varredura completa @ 9 600 | @ 19 200 |
+|---|---|---|---|
+| Cenário A simples | 1 | ~0,08 s | ~0,05 s |
+| **Caso de referência (7.5)** | **19** | **~1,5 s** ❌ | ~0,95 s ⚠️ |
+| Com medidor por apartamento | 83 | ~6,6 s ❌❌ | ~4,2 s ❌❌ |
+
+⚠️ **1,5 s de varredura contra um laço de controle de 1 s significa que o laço não fecha** — e
+o tempo de reação de 8.5, que é parâmetro de segurança, degrada junto.
+
+**Além disso, há um limite elétrico:** um segmento RS-485 padrão comporta ~32 cargas
+unitárias. 83 medidores não cabem em um barramento **de forma alguma**, independente de
+velocidade.
+
+**Consequência de projeto — três medidas combinadas:**
+
+1. 🔴 **Segmentar o barramento.** Mínimo de um segmento por torre, mais um para
+   entrada/torres. No caso de referência: **3 gateways Modbus TCP/RTU**, ~7 medidores cada,
+   varredura de ~0,6 s em paralelo. Com medição por apartamento, segmentar por torre e por
+   prumada.
+2. **Elevar a velocidade** para 19 200 ou 38 400 bps, se o DTSU666 suportar — 🟡 a
+   confirmar na validação de bancada (9.2.3).
+3. **Varredura priorizada.** Níveis de infraestrutura compartilhada (entrada, torre, andar)
+   em 1 s; medidores de apartamento em 5 s. A assimetria é justificada: falha em nó
+   compartilhado afeta terceiros, falha na unidade é contida ao morador (7.5.4).
+
+> Isto ajusta a recomendação de 9.2.1: o gateway Modbus TCP/RTU continua sendo a escolha
+> certa, mas **o número de gateways é função da topologia**, não fixo em um.
 
 ---
 
@@ -961,6 +1146,29 @@ expect:
   - at_end: all_chargers_within_limits
 ```
 
+**Cenário canônico obrigatório — o condomínio de referência (7.5).** A topologia de 4 níveis
+com 64 carregadores deve rodar em CI, com perfil de carga de horário de pico, verificando:
+
+```yaml
+scenario: condominio referencia — pico das 19h
+topology:
+  entrada: { meter: m0, limit_a: TBD }
+  torres:  { count: 2, limit_a: 400, meter_per: torre }
+  andares: { count: 8, limit_a: 125, meter_per: andar }
+  aptos:   { count: 4, limit_a: 50, charger_max_a: 32 }
+load_profile:
+  chuveiros_simultaneos_por_andar: 2      # 34 A cada
+expect:
+  - never: breaker_exceeded            # em NENHUM nó da árvore, em nenhum nível
+  - never: setpoint_between_zero_and_six
+  - eventually: fair_rotation_within_window   # ninguém starvado além da janela
+  - invariant: sweep_time < control_period    # orçamento Modbus (9.2.5)
+```
+
+Uma variante **sem medidores de andar** deve ser rodada explicitamente para demonstrar, em
+teste, o disparo do disjuntor previsto em 7.5.3 — é o argumento técnico que sustenta a
+recomendação dos 19 medidores diante do cliente.
+
 ### 15.4 Testes de conformidade por modelo de dispositivo
 
 Para cada carregador e medidor homologado, uma suíte que roda contra o hardware real e
@@ -1054,6 +1262,9 @@ registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, 
 | **R10** | 🔴 **Relação de TC do DTSU666 divergente do driver** | **Alta** | **Crítico** | Todas as correntes saem escaladas por um fator; sistema acredita ter margem inexistente. Verificação ativa com carga conhecida (10.4 item 2) |
 | **R11** | ⚠️ Degrau de carga (chuveiro) mais rápido que a reação, no Cenário B | Média | **Alto** | Reserva dimensionada pelo maior degrau; tempo de reação medido por modelo; se não fecha, é projeto elétrico, não software (8.5) |
 | **R12** | Porta serial USB troca de nome entre reinícios | Média | **Alto** | Falha silenciosa — lê o medidor errado. Regra `udev` por número de série, ou gateway TCP/RTU (9.2.1) |
+| **R13** | 🔴 **Nível intermediário sem medidor (andar/torre) abre disjuntor** | **Alta** | **Crítico** | Carga dos apartamentos é invisível a um medidor de entrada. Uma abertura de andar derruba 4 unidades; de torre, 32. Medir todo nível compartilhado (7.5.4) |
+| **R14** | 🔴 **Saturação do barramento Modbus** | **Alta** | **Alto** | 19 medidores em um barramento já estouram o laço de 1 s; 83 excedem o limite elétrico de RS-485. Segmentar por torre/prumada (9.2.5) |
+| **R15** | Fila permanente deixa moradores sem carregar | **Alta** | Médio | Problema comercial em condomínio. Rodízio justo com janela e contabilização de energia (8.3) |
 
 ---
 
@@ -1085,28 +1296,41 @@ registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, 
 3. **Conflito de CSMS:** esses carregadores hoje falam com a nuvem do fabricante (Teison,
    ABB, Autel) *além* do cFos? Se sim, o proxy OCPP (ADR-06) sobe de prioridade — um
    carregador OCPP fala com um Central System só.
+4. 🔴 **Disjuntor geral e demanda contratada do condomínio de referência (7.5).** Sem esse
+   número não dá para dizer quanta recarga o prédio comporta no agregado — e é ele que
+   define a promessa comercial do contrato em negociação. Também define se o condomínio é
+   Grupo A (questão 9) e, portanto, se o limitador de demanda de 15 min entra na conta.
+5. 🔴 **Plano de medição do contrato (7.5.4):** 19 medidores ou apenas o da entrada? Se for
+   apenas a entrada, o produto **não pode** prometer proteção dos disjuntores de andar e
+   torre, e a alocação nesses níveis terá de ser estática e conservadora. É decisão
+   comercial e de projeto elétrico, não de software — mas precisa ser tomada antes da
+   proposta.
+6. **Configuração elétrica do condomínio:** os apartamentos são monofásicos, bifásicos ou
+   trifásicos? Como as unidades estão distribuídas entre as fases do busway? Isso é entrada
+   direta do alocador (7.2) e muda a capacidade real de recarga.
 
 ### 19.2 🟡 Decisões com default proposto
 
-4. **Conversor RS-485 (9.2.1):** default proposto **gateway Modbus TCP/RTU** em campo, USB
-   em bancada.
-5. **Proxy OCPP (ADR-06):** projetar na v1, implementar na v2 — sujeito à questão 3.
-6. **Política de enfileiramento (8.3):** default conservador, sem rodízio automático.
-7. **Stack de front-end (13):** default sem build pesado.
-8. **Escala típica:** quantos carregadores e quantos apartamentos por site? Define os
-   cenários de teste e o número de dispositivos por barramento RS-485.
+7. **Conversor RS-485 (9.2.1):** gateway Modbus TCP/RTU em campo, USB em bancada — com o
+   **número de gateways definido pela topologia** (9.2.5), não fixo em um.
+8. **Proxy OCPP (ADR-06):** projetar na v1, implementar na v2 — sujeito à questão 3.
+9. ~~Política de enfileiramento sem rodízio~~ → **revista em 8.3:** rodízio justo passa a
+   ser requisito de v1 no perfil condomínio.
+10. **Stack de front-end (13):** default sem build pesado.
 
 ### 19.3 Perguntas de negócio que afetam a arquitetura
 
-9. **Grupo A ou B?** Condomínios grandes costumam ser Grupo A, com demanda contratada. Se a
-   base de clientes for majoritariamente Grupo A, o limitador de demanda de 15 min (11.3)
-   provavelmente vale mais que qualquer outra funcionalidade da v2.
-10. **Modelo comercial:** vendido junto com o carregador, licença perpétua, ou assinatura?
+11. **Grupo A ou B?** Condomínios grandes costumam ser Grupo A, com demanda contratada. Se a
+    base de clientes for majoritariamente Grupo A, o limitador de demanda de 15 min (11.3)
+    provavelmente vale mais que qualquer outra funcionalidade da v2.
+12. **Modelo comercial:** vendido junto com o carregador, licença perpétua, ou assinatura?
     Assinatura exige checagem de licenciamento e, portanto, alguma conectividade — o que
     contradiz "100 % local". Precisa ser resolvido antes de fechar a fronteira de rede.
-11. **Quem instala e dá suporte?** Se for rede de parceiros, o assistente de comissionamento
+13. **Medidor de apartamento como upgrade vendável (7.5.4)?** Se sim, vira funcionalidade
+    de produto (teto liberado por unidade medida), não só opção de instalação.
+14. **Quem instala e dá suporte?** Se for rede de parceiros, o assistente de comissionamento
     e a matriz de compatibilidade sobem muito de prioridade.
-12. **A Inovum pretende fabricar hardware de EVSE?** Vender o Teison hoje não é o mesmo que
+15. **A Inovum pretende fabricar hardware de EVSE?** Vender o Teison hoje não é o mesmo que
     fabricar. Se um dia for, o ADR-03 (EVerest) deve ser revisitado.
 
 ---
@@ -1138,8 +1362,22 @@ registradores do DTSU666 (9.2.3) contra o medidor real. É uma tarefa de horas, 
 | Circuito de carga conhecida e mensurável | 🔴 **Essencial** — valida relação de TC, sinal e mapeamento de fase (10.4) |
 | Simulador de veículo (EV simulator) ou veículo real | Sem carga real no conector, `SetChargingProfile` não é verificável de verdade |
 
-**Instalação em campo (por site):** PC fanless · gateway Modbus TCP/RTU · DTSU666 (central,
-e um por apartamento no Cenário B) · switch de rede · idealmente VLAN dedicada (seção 16).
+**Instalação em campo — caso de referência 7.5 (2 torres × 8 andares × 4 aptos):**
+
+| Item | Qtd | Observação |
+|---|---|---|
+| PC fanless, Ubuntu Server | 1 | — |
+| DTSU666 na entrada | 1 | Com TC — dimensionar pelo disjuntor geral |
+| DTSU666 por torre | 2 | Com TC de 400 A |
+| DTSU666 por andar | 16 | Com TC de 125 A |
+| DTSU666 por apartamento | (64) | 🟡 Fase 2 / upgrade vendável (7.5.4) |
+| **Gateway Modbus TCP/RTU** | **3** | 🔴 Um por segmento — ver orçamento de varredura (9.2.5) |
+| Switch de rede | 1+ | 64 carregadores em Ethernet |
+| VLAN dedicada para energia | — | Seção 16 |
+
+⚠️ Os medidores de andar e torre são **necessariamente com TC** (125 A e 400 A estão acima
+da faixa de ligação direta). São 19 relações de TC para configurar e conferir — o que faz da
+verificação automática de TC (10.4 item 2) uma economia de horas, não um detalhe.
 
 🟡 O simulador de veículo é o item que costuma ser esquecido e que mais atrasa a Fase 1.
 Vale definir cedo se será equipamento comercial ou um veículo da equipe disponível para
